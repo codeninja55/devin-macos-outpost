@@ -1,0 +1,8 @@
+.DS_Store
+.build/
+*.app/
+*.dSYM/
+.devin/
+outposts_auth.json
+.env
+.env.*
