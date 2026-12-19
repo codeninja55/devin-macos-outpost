@@ -1,0 +1,27 @@
+#!/bin/sh
+set -eu
+
+case "${1:-start}" in
+    start)
+        if [ "$#" -gt 1 ]; then
+            printf 'Usage: devin-outpost start\n' >&2
+            exit 2
+        fi
+        ;;
+    --help|-h)
+        printf 'Usage: devin-outpost start\n'
+        exit 0
+        ;;
+    *)
+        printf 'Usage: devin-outpost start\n' >&2
+        exit 2
+        ;;
+esac
+
+app="$HOME/Applications/Devin Outpost.app"
+if [ ! -d "$app" ]; then
+    printf 'Devin Outpost is missing from %s.\n' "$app" >&2
+    exit 1
+fi
+
+exec /usr/bin/open -g -a "$app"
