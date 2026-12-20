@@ -2,6 +2,7 @@ import AppKit
 import OSLog
 import ServiceManagement
 
+private let capacity = 8
 private let logger = Logger(subsystem: "local.devin-outpost", category: "status")
 private let home = FileManager.default.homeDirectoryForCurrentUser
 private let devin = home.appendingPathComponent(".local/bin/devin")
@@ -30,7 +31,7 @@ private struct Outpost: Decodable {
         url.path = "/opbeta/outposts/devins"
         url.queryItems = [
             URLQueryItem(name: "outpost", value: outpost_id),
-            URLQueryItem(name: "limit", value: "1"),
+            URLQueryItem(name: "limit", value: "100"),
         ]
         guard let endpoint = url.url else { return nil }
         var request = URLRequest(url: endpoint, timeoutInterval: 8)
@@ -50,21 +51,47 @@ private final class RejectRedirects: NSObject, URLSessionTaskDelegate {
     }
 }
 
-private func queueStatus(_ outpost: Outpost) async -> String {
-    guard let request = outpost.queueRequest() else { return "Unsupported Outpost configuration" }
+private struct Queue: Decodable {
+    struct Item: Decodable {
+        struct Status: Decodable {
+            let phase: String
+            let acceptor_id: String?
+        }
+        let status: Status
+    }
+    let items: [Item]
+    let has_next_page: Bool
+
+    func usage(for id: String?) -> Int? {
+        guard let id, !id.isEmpty, !has_next_page else { return nil }
+        let slots = Set((1...capacity).map { $0 == 1 ? id : "\(id)-\($0)" })
+        let claimed = items.filter { $0.status.phase == "claimed" }
+        let owners = claimed.compactMap { $0.status.acceptor_id }
+        guard owners.count == claimed.count else { return nil }
+        return slots.intersection(owners).count
+    }
+}
+
+private func queueStatus(_ outpost: Outpost) async -> (status: String, used: Int?) {
+    guard let request = outpost.queueRequest() else { return ("Unsupported Outpost configuration", nil) }
     let configuration = URLSessionConfiguration.ephemeral
     configuration.timeoutIntervalForResource = 8
     let session = URLSession(configuration: configuration, delegate: RejectRedirects(), delegateQueue: nil)
     defer { session.invalidateAndCancel() }
 
     do {
-        let (_, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else { return "Queue unavailable" }
-        if http.statusCode == 200, http.mimeType == "application/json" { return "Connected" }
-        if http.statusCode == 401 || http.statusCode == 403 { return "Outpost credentials rejected" }
-        return "Queue unavailable (HTTP \(http.statusCode))"
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else { return ("Queue unavailable", nil) }
+        if http.statusCode == 200, http.mimeType == "application/json" {
+            let file = home.appendingPathComponent(".devin/worker/acceptor_id")
+            let id = try? String(contentsOf: file, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+            let queue = try? JSONDecoder().decode(Queue.self, from: data)
+            return ("Connected", queue?.usage(for: id))
+        }
+        if http.statusCode == 401 || http.statusCode == 403 { return ("Outpost credentials rejected", nil) }
+        return ("Queue unavailable (HTTP \(http.statusCode))", nil)
     } catch {
-        return "Queue unavailable"
+        return ("Queue unavailable", nil)
     }
 }
 
@@ -91,7 +118,7 @@ private func existingWorker() -> Bool? {
 
 @MainActor
 private final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let menu = NSMenu()
     private var worker: Process?
     private var timer: Timer?
@@ -115,14 +142,17 @@ private final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return false
     }
 
-    private func setStatus(_ value: String) {
+    private func setStatus(_ value: String, used: Int? = nil) {
         status = value
         let connected = value == "Connected"
         let symbol = connected ? "checkmark.circle.fill" : "circle.dashed"
         item.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Devin Outpost: \(value)")
         item.button?.image?.isTemplate = !connected
         item.button?.contentTintColor = connected ? .systemGreen : nil
-        item.button?.toolTip = "Devin Outpost: \(value)"
+        let count = "\(used.map(String.init) ?? "?")/\(capacity)"
+        item.button?.imagePosition = .imageLeading
+        item.button?.title = connected ? " \(count)" : ""
+        item.button?.toolTip = connected ? "Devin Outpost: \(value), \(count) sessions in use" : "Devin Outpost: \(value)"
         logger.info("Status: \(value, privacy: .public)")
     }
 
@@ -150,7 +180,7 @@ private final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let process = Process()
         process.executableURL = devin
-        process.arguments = ["worker", "start"]
+        process.arguments = ["worker", "start", "--concurrency", String(capacity)]
         process.currentDirectoryURL = home
         var environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("DEVIN_") }
         environment["PATH"] = "\(home.path)/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -192,7 +222,7 @@ private final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let result = await queueStatus(outpost)
             guard !Task.isCancelled, self.worker === worker else { return }
             probe = nil
-            if worker.isRunning { setStatus(result) }
+            if worker.isRunning { setStatus(result.status, used: result.used) }
         }
     }
 
@@ -212,7 +242,7 @@ private final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let worker, worker.isRunning, !manualStop else { return }
         let alert = NSAlert()
         alert.messageText = "Stop the Outpost worker?"
-        alert.informativeText = "This can interrupt an active Devin session."
+        alert.informativeText = "This can interrupt active Devin sessions."
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Stop Worker")
         activateForAlert()
@@ -301,7 +331,7 @@ private final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let worker, worker.isRunning else { return .terminateNow }
         let alert = NSAlert()
         alert.messageText = "Quit Devin Outpost?"
-        alert.informativeText = "Quitting stops the worker and can interrupt an active Devin session."
+        alert.informativeText = "Quitting stops the worker and can interrupt active Devin sessions."
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Quit and Stop Worker")
         activateForAlert()
@@ -323,8 +353,9 @@ private enum DevinOutpost {
                 exit(1)
             }
             let result = await queueStatus(outpost)
-            print(result)
-            exit(result == "Connected" ? 0 : 1)
+            print(result.status)
+            if let used = result.used { print("\(used)/\(capacity) sessions in use") }
+            exit(result.status == "Connected" ? 0 : 1)
         }
 
         let app = NSApplication.shared
