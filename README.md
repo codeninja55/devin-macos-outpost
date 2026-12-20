@@ -23,3 +23,7 @@ You can also open **Devin Outpost** from your Applications folder. If `~/.local/
 If the menu shows **Outpost setup required**, select **Log In to Devin…**. Follow Devin's prompts in Terminal to sign in and set up the Outpost. The app uses the worker credentials saved by the Devin CLI in your home directory.
 
 Use **Stop Worker…** to stop the worker that the app started. Select **Open at Login** to start the app when you sign in to macOS.
+
+## Session capacity
+
+The app starts the worker with `--concurrency 8`. The menu bar shows how many of this Mac's eight slots have claimed sessions. The count refreshes every 10 seconds. A question mark means the app could not verify the count.
